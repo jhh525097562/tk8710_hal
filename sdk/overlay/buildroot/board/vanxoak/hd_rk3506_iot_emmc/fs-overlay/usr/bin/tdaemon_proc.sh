@@ -90,7 +90,7 @@ proc_restart_and_wait() {
     set -f
     set -- $cmdline
     set +f
-    "$@" >/dev/null 2>&1 &
+    "$@" 9>&- >/dev/null 2>&1 &
     local t=0
     while [ $t -lt "$ACTIVE_RESTART_TIMEOUT" ]; do
         if proc_is_running "$cmdline"; then
@@ -104,8 +104,20 @@ proc_restart_and_wait() {
     return 1
 }
 
+proc_start_gateway() (
+    umask 077
+    exec 9>/run/rf-debug/radio.lock
+    flock -n 9 || exit 0
+    [ ! -e /run/rf-debug/manual ] || exit 0
+    [ ! -e /var/run/app-upgrade-maintenance ] || exit 0
+    proc_is_running "$1" || proc_restart_and_wait "$1"
+)
+
 proc_tick() {
     [ ! -e /var/run/app-upgrade-maintenance ] || return 0
+    if command -v flock >/dev/null 2>&1 && mkdir -m 700 -p /run/rf-debug; then
+        : > /run/rf-debug-supervisor-v1
+    fi
     local cmdline
     while IFS= read -r cmdline; do
         [ ! -e /var/run/app-upgrade-maintenance ] || return 0
@@ -117,6 +129,7 @@ proc_tick() {
         case "$name" in
             mqtt_bridge|tk8710_gw) gated=1 ;;
         esac
+        [ "$name" != tk8710_gw ] || [ ! -e /run/rf-debug/manual ] || continue
 
         if proc_is_running "$cmdline"; then
             continue
@@ -132,7 +145,11 @@ proc_tick() {
             continue
         fi
 
-        proc_restart_and_wait "$cmdline" || true
+        if [ "$name" = tk8710_gw ] && [ -e /run/rf-debug-supervisor-v1 ]; then
+            proc_start_gateway "$cmdline" || true
+        else
+            proc_restart_and_wait "$cmdline" || true
+        fi
     done <<EOF
 $ACTIVE_PROCESS_ENTRIES
 EOF

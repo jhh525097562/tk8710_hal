@@ -6,10 +6,11 @@
 #include "gateway_version.h"
 #include "network_manager.h"
 #include "upgrade_manager.h"
-#include "ipc_command_client.h"
 #include "web_resources.h"
 #include "file_logger.h"
 #include "watchdog_status.h"
+#include "mqtt_web_status.h"
+#include "rf_debug.h"
 #include "log_export.h"
 #include <dirent.h>
 #include <errno.h>
@@ -35,17 +36,16 @@
 
 static struct mg_mgr mgr;
 static AppConfig app_config;
+static char session_token[65];
 static const char *TRAFFIC_STATS_PATH = "/etc/turbotraffic";
 static const char *TRAFFIC_STATS_TMP_PATH = "/etc/turbotraffic.web.tmp";
 static const char *RF_STATS_PATH = "/var/run/mqtt_stats.json";
 static const char *RF_STATS_BASELINE_PATH = "/var/run/mqtt_stats_baseline.json";
 static const char *RF_STATS_BASELINE_TMP_PATH = "/var/run/mqtt_stats_baseline.web.tmp";
-static const char *RF_SCAN_SOCKET_PATH = "/tmp/data_collect.sock";
 static const char *RF_SCAN_STATUS_PATH = "/tmp/data_collect_status.json";
 /* tk8710_gw runs with /userdata as its working directory.  The sweep writer
  * stores one frequency line followed by eight antenna noise-floor lines. */
 static const char *RF_SCAN_RESULT_PATH = "/userdata/SweepFreqResult/Result.txt";
-static const char *RF_ACM_SOCKET_PATH = "/tmp/acm.sock";
 static const char *RF_ACM_STATUS_PATH = "/tmp/acm_status.json";
 static const char *RF_ACM_RESULT_PATH = "/tmp/acm_result.json";
 static const char *UPGRADE_UPLOAD_PATH = "/tmp/image.swu";
@@ -97,10 +97,18 @@ static void reply_redirect(struct mg_connection *c, const char *location) {
 
 // 辅助函数：检查 Cookie
 static bool is_authed(struct mg_http_message *hm) {
-  struct mg_str *cookie = mg_http_get_header(hm, "Cookie");
-  if (cookie == NULL) return false;
-  const struct mg_str session = {"session=admin", sizeof("session=admin") - 1};
-  return mg_strstr(*cookie, session) != NULL;
+    struct mg_str *cookie = mg_http_get_header(hm, "Cookie");
+    if (!cookie || !session_token[0]) return false;
+    const char *part = cookie->ptr, *end = part + cookie->len;
+    while (part < end) {
+        while (part < end && (*part == ' ' || *part == ';' || *part == '\t')) ++part;
+        const char *next = memchr(part, ';', (size_t)(end - part));
+        if (!next) next = end;
+        if (next - part == 72 && !memcmp(part, "session=", 8) &&
+            !memcmp(part + 8, session_token, 64)) return true;
+        part = next;
+    }
+    return false;
 }
 
 // 辅助函数：直接发送 HTML 内容（不格式化）
@@ -205,64 +213,6 @@ static bool parse_query_long(struct mg_str *query, const char *name, long *value
     return true;
 }
 
-static bool normalize_rf_scan_freq(const char *input, char *output, size_t output_len) {
-    char sanitized[32] = {0};
-    char *end = NULL;
-    double value = 0.0;
-    size_t j = 0;
-    size_t i;
-
-    if (!input || !output || output_len < 4) return false;
-
-    for (i = 0; input[i] != '\0' && j + 1 < sizeof(sanitized); ++i) {
-        unsigned char ch = (unsigned char)input[i];
-        if (isspace(ch)) continue;
-        if (ch == 'm' || ch == 'M') break;
-        if ((ch >= '0' && ch <= '9') || ch == '.') {
-            sanitized[j++] = (char)ch;
-        } else {
-            return false;
-        }
-    }
-
-    if (j == 0) return false;
-
-    errno = 0;
-    value = strtod(sanitized, &end);
-    if (errno != 0 || end == sanitized || *end != '\0') return false;
-    if (value < 100.0 || value > 1000.0) return false;
-
-    if (snprintf(output, output_len, "%.1fM", value) >= (int)output_len) return false;
-    return true;
-}
-
-static bool parse_rf_scan_freq_value(const char *input, double *value) {
-    char normalized[32] = {0};
-    char *end = NULL;
-
-    if (!value) return false;
-    if (!normalize_rf_scan_freq(input, normalized, sizeof(normalized))) return false;
-
-    errno = 0;
-    *value = strtod(normalized, &end);
-    if (errno != 0 || end == normalized) return false;
-    return true;
-}
-
-static bool parse_rf_scan_mode(const char *input, char *mode, size_t mode_len) {
-    if (!input || !mode || mode_len == 0) return false;
-    if (strcmp(input, "62.5k") != 0 &&
-        strcmp(input, "125k") != 0 &&
-        strcmp(input, "250k") != 0 &&
-        strcmp(input, "500k") != 0) {
-        return false;
-    }
-
-    strncpy(mode, input, mode_len - 1);
-    mode[mode_len - 1] = '\0';
-    return true;
-}
-
 static bool rf_acm_result_item_extract(struct json_object *item_obj,
                                        int *channel_out,
                                        const char **status_out) {
@@ -285,93 +235,6 @@ static bool rf_acm_result_item_extract(struct json_object *item_obj,
     *channel_out = channel;
     *status_out = status;
     return true;
-}
-
-static void handle_api_rf_scan_start(struct mg_connection *c, struct mg_http_message *hm) {
-    char start_input[32] = {0};
-    char stop_input[32] = {0};
-    char mode_input[16] = {0};
-    char mode[16] = "125k";
-    char freq_start[32] = {0};
-    char freq_stop[32] = {0};
-    char args[IPC_CLIENT_MAX_COMMAND_LEN + 1] = {0};
-    char response[IPC_CLIENT_MAX_RESPONSE_LEN] = {0};
-    char escaped[IPC_CLIENT_MAX_RESPONSE_LEN * 2] = {0};
-    double start_value = 0.0;
-    double stop_value = 0.0;
-    int ret;
-
-    if (mg_vcmp(&hm->method, "POST") != 0) {
-        mg_http_reply(c, 405, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"Method not allowed\"}");
-        return;
-    }
-
-    if (mg_http_get_var(&hm->body, "freq_start", start_input, sizeof(start_input)) <= 0 ||
-        mg_http_get_var(&hm->body, "freq_stop", stop_input, sizeof(stop_input)) <= 0) {
-        mg_http_reply(c, 400, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"频点参数不能为空\"}");
-        return;
-    }
-
-    if (mg_http_get_var(&hm->body, "mode", mode_input, sizeof(mode_input)) > 0 &&
-        !parse_rf_scan_mode(mode_input, mode, sizeof(mode))) {
-        mg_http_reply(c, 400, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"模式参数非法，必须是 62.5k、125k、250k、500k 之一\"}");
-        return;
-    }
-
-    if (!normalize_rf_scan_freq(start_input, freq_start, sizeof(freq_start)) ||
-        !normalize_rf_scan_freq(stop_input, freq_stop, sizeof(freq_stop)) ||
-        !parse_rf_scan_freq_value(start_input, &start_value) ||
-        !parse_rf_scan_freq_value(stop_input, &stop_value)) {
-        mg_http_reply(c, 400, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"频点格式非法，请输入类似 470.5M\"}");
-        return;
-    }
-
-    if (start_value > stop_value) {
-        mg_http_reply(c, 400, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"起始频点不能大于结束频点\"}");
-        return;
-    }
-
-    if (snprintf(args, sizeof(args), "freq_start=%s freq_stop=%s mode=%s", freq_start, freq_stop, mode) >= (int)sizeof(args)) {
-        mg_http_reply(c, 400, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"扫频参数过长\"}");
-        return;
-    }
-
-    ret = ipc_client_start_task_with_args(RF_SCAN_SOCKET_PATH,
-                                          args,
-                                          response,
-                                          sizeof(response),
-                                          IPC_CLIENT_DEFAULT_TIMEOUT_MS);
-    if (ret != 0) {
-        mg_http_reply(c, 502, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"业务进程未启动或本地通信失败\"}");
-        return;
-    }
-
-    json_escape(response, escaped, sizeof(escaped));
-    if (strcmp(response, "OK") == 0) {
-        mg_http_reply(c, 200, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"ok\",\"state\":\"running\",\"message\":\"任务已启动\",\"response\":\"%s\",\"freq_start\":\"%s\",\"freq_stop\":\"%s\",\"mode\":\"%s\"}",
-                      escaped, freq_start, freq_stop, mode);
-        return;
-    }
-
-    if (strcmp(response, "BUSY") == 0) {
-        mg_http_reply(c, 200, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"busy\",\"state\":\"running\",\"message\":\"扫频任务正在执行中\",\"response\":\"%s\"}",
-                      escaped);
-        return;
-    }
-
-    mg_http_reply(c, 500, "Content-Type: application/json; charset=utf-8\r\n",
-                  "{\"status\":\"error\",\"message\":\"%s\",\"response\":\"%s\"}",
-                  escaped[0] ? escaped : "服务端返回错误",
-                  escaped);
 }
 
 static void handle_api_rf_scan_status(struct mg_connection *c) {
@@ -531,49 +394,6 @@ cleanup:
                       "{\"status\":\"error\",\"message\":\"%s\"}",
                       error_message);
     }
-}
-
-static void handle_api_rf_acm_start(struct mg_connection *c, struct mg_http_message *hm) {
-    char response[IPC_CLIENT_MAX_RESPONSE_LEN] = {0};
-    char escaped[IPC_CLIENT_MAX_RESPONSE_LEN * 2] = {0};
-    int ret;
-
-    if (mg_vcmp(&hm->method, "POST") != 0) {
-        mg_http_reply(c, 405, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"Method not allowed\"}");
-        return;
-    }
-
-    ret = ipc_client_send_command(RF_ACM_SOCKET_PATH,
-                                  "START acm",
-                                  response,
-                                  sizeof(response),
-                                  IPC_CLIENT_DEFAULT_TIMEOUT_MS);
-    if (ret != 0) {
-        mg_http_reply(c, 502, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"error\",\"message\":\"业务进程未启动或本地通信失败\"}");
-        return;
-    }
-
-    json_escape(response, escaped, sizeof(escaped));
-    if (strcmp(response, "OK") == 0) {
-        mg_http_reply(c, 200, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"ok\",\"state\":\"running\",\"message\":\"ACM任务已启动\",\"response\":\"%s\"}",
-                      escaped);
-        return;
-    }
-
-    if (strcmp(response, "BUSY") == 0) {
-        mg_http_reply(c, 200, "Content-Type: application/json; charset=utf-8\r\n",
-                      "{\"status\":\"busy\",\"state\":\"running\",\"message\":\"ACM任务正在执行中\",\"response\":\"%s\"}",
-                      escaped);
-        return;
-    }
-
-    mg_http_reply(c, 500, "Content-Type: application/json; charset=utf-8\r\n",
-                  "{\"status\":\"error\",\"message\":\"%s\",\"response\":\"%s\"}",
-                  escaped[0] ? escaped : "服务端返回错误",
-                  escaped);
 }
 
 static void handle_api_rf_acm_status(struct mg_connection *c) {
@@ -1119,12 +939,15 @@ static void send_page_end(struct mg_connection *c) {
 // 登录页面
 static void handle_login(struct mg_connection *c, struct mg_http_message *hm) {
     if (mg_vcmp(&hm->method, "POST") == 0) {
-        char user[64], pass[64];
-        mg_http_get_var(&hm->body, "username", user, sizeof(user));
-        mg_http_get_var(&hm->body, "password", pass, sizeof(pass));
+        char user[64] = {0}, pass[64] = {0};
+        int user_len = mg_http_get_var(&hm->body, "username", user, sizeof(user));
+        int pass_len = mg_http_get_var(&hm->body, "password", pass, sizeof(pass));
         
-        if (strcmp(user, "admin") == 0 && strcmp(pass, app_config.web_password) == 0) {
-            reply_redirect_with_headers(c, "/status", "Set-Cookie: session=admin; Path=/; HttpOnly\r\n");
+        if (session_token[0] && user_len == 5 && pass_len > 0 &&
+            strcmp(user, "admin") == 0 && strcmp(pass, app_config.web_password) == 0) {
+            char headers[144];
+            snprintf(headers, sizeof(headers), "Set-Cookie: session=%s; Path=/; HttpOnly; SameSite=Strict\r\n", session_token);
+            reply_redirect_with_headers(c, "/status", headers);
         } else {
             reply_html(c, 200, "Login Failed"); // 简化处理
         }
@@ -1257,6 +1080,7 @@ static void handle_api_system_info(struct mg_connection *c) {
     json_object_put(live);
     json_object_object_add(root, "rfstatus", telemetry_rf_status("/userdata/RFStatus/RFstatus.txt"));
     json_object_object_add(root, "watchdog", watchdog_status_read());
+    json_object_object_add(root, "mqtt", mqtt_web_status_read());
     json_object_object_add(root, "gps_enabled", NULL);
     FILE *policy = fopen("/var/run/tk8710_gps_policy", "r");
     long pid; int enabled; unsigned long long recorded_ticks;
@@ -1600,9 +1424,55 @@ static void handle_api_rf_stats_reset(struct mg_connection *c, struct mg_http_me
 }
 
 static void handle_rf(struct mg_connection *c) {
-    send_page_start(c, "射频", "rf");
-    send_chunk(c, "%s", RES_HTML_RF_HTML);
+    send_page_start(c, "系统调试", "rf");
+    send_chunk(c, "%s", RES_HTML_SYSTEM_DEBUG_HTML);
     send_page_end(c);
+}
+
+static void handle_debug(struct mg_connection *c, struct mg_http_message *hm)
+{
+    struct json_object *payload = NULL;
+    const char *error = NULL;
+    int code = 200;
+    if (mg_http_match_uri(hm, "/api/debug/action")) {
+        struct mg_str *type = mg_http_get_header(hm, "Content-Type");
+        if (mg_vcmp(&hm->method, "POST") != 0) {
+            code = 405;
+            error = "需要 POST 请求";
+        } else if (!type || mg_vcmp(type, "application/json") || hm->body.len > 4096) {
+            code = 415;
+            error = "请求须为 JSON";
+        } else {
+            struct json_tokener *tok = json_tokener_new();
+            if (tok) {
+                json_tokener_set_flags(tok, JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+                payload = json_tokener_parse_ex(tok, hm->body.ptr, (int)hm->body.len);
+                if (json_tokener_get_error(tok) != json_tokener_success ||
+                    !json_object_is_type(payload, json_type_object)) {
+                    code = 400;
+                    error = "请求格式无效";
+                } else code = rf_debug_submit(payload, &error);
+                json_tokener_free(tok);
+            } else code = 500;
+            json_object_put(payload);
+            payload = json_object_new_object();
+            json_object_object_add(payload, "message", json_object_new_string(error ? error : "操作已提交"));
+        }
+    } else if (mg_vcmp(&hm->method, "GET") != 0) {
+        code = 405;
+        error = "需要 GET 请求";
+    } else if (mg_http_match_uri(hm, "/api/debug/status")) {
+        payload = rf_debug_status();
+    } else {
+        payload = rf_debug_result(mg_http_match_uri(hm, "/api/debug/acm") ? "acm" : "scan");
+    }
+    if (error && !payload) {
+        payload = json_object_new_object();
+        json_object_object_add(payload, "message", json_object_new_string(error));
+    }
+    mg_http_reply(c, code, "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n",
+                  "%s", payload ? json_object_to_json_string_ext(payload, JSON_C_TO_STRING_PLAIN) : "null");
+    json_object_put(payload);
 }
 
 // 状态页面
@@ -1657,16 +1527,27 @@ static void handle_status(struct mg_connection *c) {
 static void handle_config(struct mg_connection *c, struct mg_http_message *hm) {
     if (mg_vcmp(&hm->method, "POST") == 0) {
         char buf[128];
+        char gwid[18] = {0};
+        if (mg_http_get_var(&hm->body, "gateway_id", gwid, sizeof(gwid)) != 16 ||
+            strspn(gwid, "0123456789abcdefABCDEF") != 16) {
+            reply_html(c, 400, "Gateway ID 必须为 16 位十六进制字符");
+            return;
+        }
+        bool gwid_changed = strcmp(gwid, app_config.gateway_id) != 0;
         if (mg_http_get_var(&hm->body, "mqtt_host", buf, sizeof(buf)) > 0) strncpy(app_config.mqtt_host, buf, sizeof(app_config.mqtt_host));
         if (mg_http_get_var(&hm->body, "mqtt_port", buf, sizeof(buf)) > 0) app_config.mqtt_port = atoi(buf);
         if (mg_http_get_var(&hm->body, "username", buf, sizeof(buf)) > 0) strncpy(app_config.username, buf, sizeof(app_config.username));
         if (mg_http_get_var(&hm->body, "password", buf, sizeof(buf)) > 0) strncpy(app_config.password, buf, sizeof(app_config.password));
-        if (mg_http_get_var(&hm->body, "gateway_id", buf, sizeof(buf)) > 0) strncpy(app_config.gateway_id, buf, sizeof(app_config.gateway_id));
-        if (mg_http_get_var(&hm->body, "pub_topic", buf, sizeof(buf)) > 0) strncpy(app_config.pub_topic, buf, sizeof(app_config.pub_topic));
-        if (mg_http_get_var(&hm->body, "sub_topic", buf, sizeof(buf)) > 0) strncpy(app_config.sub_topic, buf, sizeof(app_config.sub_topic));
+        if (gwid_changed) {
+            snprintf(app_config.gateway_id, sizeof(app_config.gateway_id), "%s", gwid);
+            snprintf(app_config.pub_topic, sizeof(app_config.pub_topic), "tkg%s/msg/up", gwid);
+            snprintf(app_config.sub_topic, sizeof(app_config.sub_topic), "tkg%s/msg/down", gwid);
+        } else {
+            if (mg_http_get_var(&hm->body, "pub_topic", buf, sizeof(buf)) > 0) strncpy(app_config.pub_topic, buf, sizeof(app_config.pub_topic));
+            if (mg_http_get_var(&hm->body, "sub_topic", buf, sizeof(buf)) > 0) strncpy(app_config.sub_topic, buf, sizeof(app_config.sub_topic));
+        }
         if (mg_http_get_var(&hm->body, "heartbeat_interval", buf, sizeof(buf)) > 0) app_config.heartbeat_interval = atoi(buf);
         if (mg_http_get_var(&hm->body, "qos", buf, sizeof(buf)) > 0) app_config.qos = atoi(buf);
-        if (mg_http_get_var(&hm->body, "antenna_count", buf, sizeof(buf)) > 0) app_config.antenna_count = atoi(buf);
 
         bool eth_checked = mg_http_get_var(&hm->body, "net_eth", buf, sizeof(buf)) > 0;
         bool wifi_checked = mg_http_get_var(&hm->body, "net_wifi", buf, sizeof(buf)) > 0;
@@ -1703,15 +1584,7 @@ static void handle_config(struct mg_connection *c, struct mg_http_message *hm) {
                  app_config.pub_topic, app_config.sub_topic, app_config.heartbeat_interval, app_config.qos,
                  net_iface_checked(app_config.net_interface, "ETH") ? "checked" : "",
                  net_iface_checked(app_config.net_interface, "WiFi") ? "checked" : "",
-                 net_iface_checked(app_config.net_interface, "4G") ? "checked" : "",
-                 app_config.antenna_count == 1 ? "selected" : "",
-                 app_config.antenna_count == 2 ? "selected" : "",
-                 app_config.antenna_count == 3 ? "selected" : "",
-                 app_config.antenna_count == 4 ? "selected" : "",
-                 app_config.antenna_count == 5 ? "selected" : "",
-                 app_config.antenna_count == 6 ? "selected" : "",
-                 app_config.antenna_count == 7 ? "selected" : "",
-                 app_config.antenna_count == 8 ? "selected" : "");
+                 net_iface_checked(app_config.net_interface, "4G") ? "checked" : "");
 
         send_page_end(c);
     }
@@ -1947,10 +1820,13 @@ static void event_handler(struct mg_connection *c, int ev, void *ev_data, void *
             else if (mg_http_match_uri(hm, "/api/active_ip")) handle_active_ip_api(c);
             else if (mg_http_match_uri(hm, "/api/system_info")) handle_api_system_info(c);
             else if (mg_http_match_uri(hm, "/api/traffic")) handle_api_traffic(c);
-            else if (mg_http_match_uri(hm, "/api/rf_acm/start")) handle_api_rf_acm_start(c, hm);
+            else if (mg_http_match_uri(hm, "/api/debug/status") || mg_http_match_uri(hm, "/api/debug/action") ||
+                     mg_http_match_uri(hm, "/api/debug/acm") || mg_http_match_uri(hm, "/api/debug/scan"))
+                handle_debug(c, hm);
+            else if (mg_http_match_uri(hm, "/api/rf_acm/start") || mg_http_match_uri(hm, "/api/rf_scan/start"))
+                mg_http_reply(c, 410, "", "Use /api/debug/action");
             else if (mg_http_match_uri(hm, "/api/rf_acm/status")) handle_api_rf_acm_status(c);
             else if (mg_http_match_uri(hm, "/api/rf_acm/result")) handle_api_rf_acm_result(c);
-            else if (mg_http_match_uri(hm, "/api/rf_scan/start")) handle_api_rf_scan_start(c, hm);
             else if (mg_http_match_uri(hm, "/api/rf_scan/status")) handle_api_rf_scan_status(c);
             else if (mg_http_match_uri(hm, "/api/rf_scan/result")) handle_api_rf_scan_result(c);
             else if (mg_http_match_uri(hm, "/api/rf_stats/reset")) handle_api_rf_stats_reset(c, hm);
@@ -1979,6 +1855,15 @@ static void event_handler(struct mg_connection *c, int ev, void *ev_data, void *
 
 void web_server_start(const char *listen_addr) {
     config_load(&app_config); // 加载配置
+    unsigned char random_bytes[32];
+    FILE *random = fopen("/dev/urandom", "rb");
+    if (random) {
+        if (fread(random_bytes, 1, sizeof(random_bytes), random) == sizeof(random_bytes)) {
+            for (size_t i = 0; i < sizeof(random_bytes); ++i)
+                snprintf(session_token + i * 2, 3, "%02x", random_bytes[i]);
+        }
+        fclose(random);
+    }
     start_network_quality_worker();
     mg_mgr_init(&mgr);
     mg_http_listen(&mgr, listen_addr, event_handler, NULL);

@@ -77,6 +77,10 @@ class MainStatusTests(unittest.TestCase):
         self.assertTrue(s['exit']['exited'])
         self.assertIn('RESULT 0', output)
 
+    def test_wakeup_protocol_and_config_retry(self):
+        _, output = self.run_case('wakeup')
+        self.assertIn('MQTT wakeup protocol passed', output)
+
     def test_broker_and_subscription_failures(self):
         for scenario, reason in [('broker_rejected', 'broker_rejected'),
                                  ('subscribe_error', 'subscribe_request_failed'),

@@ -124,6 +124,20 @@ case "$1" in
     ;;
   stop)
     echo -n "Stopping $NAME: "
+    if [ -d /run/rf-debug ]; then
+        rm -f /run/rf-debug-supervisor-v1
+        printf ns > /run/rf-debug/stop
+        exec 8>/run/rf-debug/job.lock
+        count=0
+        until flock -n 8; do
+            if [ "$count" -ge 15 ]; then
+                echo "FAIL: RF debug task still owns the radio" >&2
+                exit 1
+            fi
+            sleep 1
+            count=$((count + 1))
+        done
+    fi
     if [ -f "$PIDFILE" ]; then
         pid=$(cat "$PIDFILE")
         if is_daemon_pid "$pid"; then
@@ -155,6 +169,9 @@ case "$1" in
     killall -q -9 tk8710_gw 2>/dev/null || true
     reset_status=0
     reset_stopped_tk8710 || reset_status=$?
+    if [ "$reset_status" -eq 0 ]; then
+        rm -f /run/rf-debug/manual /run/rf-debug/local-config /run/rf-debug/stop /run/rf-debug-supervisor-v1
+    fi
     
     # 强制清理 PID 文件和锁目录，确保下次能干净启动
     rm -f "$PIDFILE"

@@ -15,6 +15,8 @@ static struct mosquitto *client;
 static void (*connected_cb)(struct mosquitto *, void *, int);
 static void (*subscribed_cb)(struct mosquitto *, void *, int, int, const int *);
 static void (*disconnected_cb)(struct mosquitto *, void *, int);
+static int fail_ipc, wakeup_ipc_count;
+static char last_wakeup_json[256];
 
 static const char *mapped(const char *path, char *buf, size_t size) {
     if (!strcmp(path, "/run/led") || !strcmp(path, "/run/led/mqtt.tmp") ||
@@ -93,7 +95,15 @@ int ipc_smp_periodic_check(ipc_smp_handle_t *h) {(void)h;return 0;}
 int ipc_smp_clear_notify(ipc_smp_handle_t *h) {(void)h;return 0;}
 int ipc_smp_ack(ipc_smp_handle_t *h,uint32_t seq) {(void)h;(void)seq;return 0;}
 int ipc_smp_send(ipc_smp_handle_t *h,uint16_t type,const void *buf,uint32_t len,uint32_t flags) {
-    (void)h;(void)type;(void)buf;(void)len;(void)flags;return 0;
+    (void)h;(void)type;(void)flags;
+    if (len == sizeof(WakeupRequest)) {
+        const WakeupRequest *request = buf;
+        if (request->msg_type == IPC_WAKEUP_REQUEST) {
+            assert(WakeupRequestValid(request) && request->wakeup_id == 222);
+            ++wakeup_ipc_count;
+        }
+    }
+    return fail_ipc ? IPC_SMP_ERR_FULL : IPC_SMP_OK;
 }
 int ipc_smp_recv(ipc_smp_handle_t *h,ipc_smp_msg_t *msg,int timeout) {
     (void)h;(void)msg;(void)timeout;return IPC_SMP_ERR_EMPTY;
@@ -132,6 +142,13 @@ int mosquitto_subscribe(struct mosquitto *m,int *mid,const char *topic,int qos) 
 int mosquitto_publish(struct mosquitto *m,int *mid,const char *topic,int len,const void *payload,int qos,bool retain) {
     (void)m;(void)mid;(void)topic;(void)len;(void)qos;(void)retain;
     struct json_object *j=json_tokener_parse(payload), *alive, *value;
+    if (j && (json_object_object_get_ex(j,"wakeup_ack",&value) ||
+              json_object_object_get_ex(j,"wakeup_result",&value))) {
+        assert(qos == 1 && !retain);
+        snprintf(last_wakeup_json, sizeof(last_wakeup_json), "%s", (const char*)payload);
+        json_object_put(j);
+        return MOSQ_ERR_SUCCESS;
+    }
     assert(j && json_object_object_get_ex(j,"alive",&alive));
     assert(json_object_object_get_ex(alive,"count",&value) && json_object_get_int(value)==32);
     assert(json_object_object_get_ex(alive,"avgsnr",&value) && json_object_get_int(value)==37);
@@ -147,6 +164,53 @@ int mosquitto_loop_stop(struct mosquitto *m,bool force) {
     connected_cb(m,callback_context,0); return 0;
 }
 
+static void send_test_message(const char *payload, int retain) {
+    struct mosquitto_message message = {
+        .topic = "test/down", .payload = (void*)payload, .payloadlen = (int)strlen(payload),
+        .retain = retain
+    };
+    on_message(client, callback_context, &message);
+}
+
+static void test_wakeup_messages(void) {
+    const char *request = "{\"request_id\":\"wake-001\",\"set\":{\"wakeup\":"
+        "{\"freq_hz\":492300000,\"mode\":3,\"duration_ms\":5000,\"wakeup_id\":222}}}";
+    send_test_message(request, 1);
+    assert(wakeup_ipc_count == 0 && strstr(last_wakeup_json, "retained_request"));
+    send_test_message("{\"request_id\":\"wake-001\",\"set\":{\"wakeup\":{},\"scan\":{}}}", 0);
+    assert(wakeup_ipc_count == 0 && strstr(last_wakeup_json, "mixed_set"));
+    send_test_message("{\"request_id\":\"wake-001\",\"set\":{\"wakeup\":"
+        "{\"freq_hz\":492300000,\"mode\":true,\"duration_ms\":5000,\"wakeup_id\":222}}}", 0);
+    assert(wakeup_ipc_count == 0 && strstr(last_wakeup_json, "invalid_request"));
+    fail_ipc = 1;
+    send_test_message(request, 0);
+    assert(wakeup_ipc_count == 3 && strstr(last_wakeup_json, "ipc_send_failed"));
+    fail_ipc = 0;
+    send_test_message(request, 0);
+    assert(wakeup_ipc_count == 4);
+
+    WakeupReply reply = { .msg_type = IPC_WAKEUP_REPLY, .state = WAKEUP_COMPLETED,
+        .request_id = "wake-001", .recovery = WAKEUP_RECOVERY_CACHED };
+    publish_wakeup_reply(callback_context, &reply);
+    assert(strstr(last_wakeup_json, "wakeup_result") &&
+           strstr(last_wakeup_json, "completed") && strstr(last_wakeup_json, "cached"));
+
+    AppContext *ctx = callback_context;
+    ctx->config_request_triggered = 1;
+    const char *config = "{\"set\":{\"config\":{\"gps_enable\":0,\"freq\":477808000,"
+        "\"nwk_num\":1,\"tdd_num\":1,\"slot_cfg\":0,\"rate_num\":1,"
+        "\"rate_cfgs\":[{\"rate\":3,\"uplink_pkt\":2,\"downlink_pkt\":2}]}}}";
+    fail_ipc = 1;
+    send_test_message(config, 0);
+    assert(!ctx->config_ack_received);
+    connected_cb(client, callback_context, 0);
+    assert(ctx->config_request_triggered && !ctx->config_ack_received);
+    fail_ipc = 0;
+    send_test_message(config, 0);
+    assert(ctx->config_ack_received);
+    puts("MQTT wakeup protocol passed");
+}
+
 int __wrap_epoll_wait(int fd,struct epoll_event *events,int max,int timeout) {
     (void)fd;(void)max;(void)timeout;
     int qos=0;
@@ -159,6 +223,7 @@ int __wrap_epoll_wait(int fd,struct epoll_event *events,int max,int timeout) {
         }
         connected_cb(client,callback_context,!strcmp(scenario,"broker_rejected") ? 5 : 0);
         snapshot("connack");
+        if (!strcmp(scenario,"wakeup")) {test_wakeup_messages();raise(SIGTERM);return 0;}
         if (!strcmp(scenario,"suback_timeout")) {mono_seconds+=11;return 0;}
         if (strcmp(scenario,"normal") && strcmp(scenario,"rejected_suback")) {raise(SIGTERM);return 0;}
         subscribed_cb(client,callback_context,next_mid+1,1,&qos);snapshot("wrong_mid");

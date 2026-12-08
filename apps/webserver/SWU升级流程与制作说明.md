@@ -1,5 +1,7 @@
 # Web SWU升级流程与制作说明
 
+2026-12-07 系统调试版将 `factory_acm`、`factory_desense`、`Test8710RFTxTone`、`Test8710RxSensitivity` 和 `Test8710W_R_Reg` 与三个主程序一起装入 userdata。独立 RF 任务由 `web_server --rf-debug-worker` 执行。新版应用 SWU 依赖带 RF 互斥的守护脚本及支持新增文件回滚的恢复脚本，详见[应用 SWU 使用说明](../swupdattool/gateway/README.md)。
+
 2026-09-15更新：已按推荐流程实现三App事务升级，接入SDK的源码、Buildroot overlay和userdata预置步骤。已在原192.168.100.62测试板进行Web升级；首次重启后DHCP地址变为192.168.100.227。完整操作见[三应用SWU使用说明](../swupdattool/gateway/README.md)，逐项证据见[验证报告](../swupdattool/gateway/验证报告.md)。
 
 ## 1. 两种升级不要混用

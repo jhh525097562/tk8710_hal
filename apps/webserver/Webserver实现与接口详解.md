@@ -1,5 +1,18 @@
 # RK3506 Webserver实现与接口详解
 
+## 2026-12-07 系统调试接口
+
+- `/api/system_info` 的 `mqtt.state` 来自 `mqtt_bridge` 的连接快照。按启动标识、PID、进程启动时间和 5 秒更新时间窗口校验。CONNACK 与 SUBACK 通过后显示已连接。
+- `/config` 要求 16 个 ASCII 十六进制字符作为 GWID。修改 GWID 时，保存端生成 `tkg<GWID>/msg/up` 和 `tkg<GWID>/msg/down`。已有 Antenna 值仍可随配置文件读写。
+- `GET /api/debug/status` 返回模式、进度、任务输出、最近接收的 NS 配置、已应用配置和最近提交的心跳。心跳记录含原始报文和本机提交时间。
+- `POST /api/debug/action` 接受 `application/json`。动作字段 `mode` 支持 `manual`、`ns`、`stop`、`normal`、`tx`、`rx`、`reg`、`acm` 和 `scan`。任务占用期间启动其他测试返回 409。
+- `GET /api/debug/scan` 和 `GET /api/debug/acm` 返回最新完整结果。文件位于 `/userdata/rf-debug`，任务失败或取消时保留上次结果。旧扫频和 ACM 启动接口返回 410。
+- 手动状态位于 `/run/rf-debug`。守护只在 NS 模式拉起业务网关。手动正常模式按 v0.91 主信道组和组内次信道查表，在下发端统一加 8000 Hz。当前网关时隙实现为 `BCN+BRD+UP+DOWN`，上下行长度单位为包块。
+- 网页一键自测调用 `Test8710W_R_Reg --testreg --volatile-only`，跳过 eFuse。指定写入检查工具输出和同一地址的回读值。
+- 修改后的随机登录会话跟随 Web 进程生命周期，重启 Web 后需要重新登录。
+
+以下 2026-09 章节保留当时实现记录。
+
 2026-09-22：`/api/system_info`新增`watchdog`对象，状态页新增“片内看门狗”，只读`/run/rk-watchdog/status.json`并验证启动标识、进程及新鲜度。详情及未进行的板端复位验证见[独立服务说明](../watchdog/README.md)。
 
 2026-09-15增补：已实现并在192.168.100.227验证分类日志导出，详见[分类日志导出使用与接口说明](分类日志导出使用与接口说明.md)。本次没有新增TK8710控制台日志保存。升级功能的最新实现和板端结果以[SWU升级流程与制作说明](SWU升级流程与制作说明.md)为准；下文2026-09-11静态审阅结论属于当时版本。

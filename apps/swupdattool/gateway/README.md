@@ -1,5 +1,13 @@
 # 三应用 SWU 升级使用说明
 
+## 2026-12-07 系统调试版
+
+新应用包在三个主程序之外，将 `factory_acm`、`factory_desense` 和三个 DriverTest 工具装入 `/userdata`。工具首次安装失败时，回滚会清理事务新增的文件。历史测试图位于 `/userdata/rf-debug`，升级事务仅替换清单内的程序。
+
+首次使用该版本需更新基础固件中的 `S99tdaemon_job`、`tdaemon_proc.sh` 和 `app_upgrade.sh`。旧基础固件会在预检拒绝新版应用 SWU。
+
+WSL 本地源码首次同步时，先运行维护源中的 `sync_apps.sh`，让 SDK 获得新版 `stage_tk8710app.sh`。后续继续使用本页的 `make_app_swu.sh` 命令。staging 会从 `TK8710_HAL_SOURCE` 编译业务网关和 DriverTest，从 880 生产工具源码编译两个工装程序。默认 HAL 源为 `/mnt/d/CodexWorkSpace/tk8710_hal_v1.6`，默认应用源为本机 RK3506 资料目录。完整 update.img 生成前执行同一 SDK staging，以包含新版基础脚本。
+
 ## 1. 适用范围
 
 本目录实现 RK3506 网关的 MQTT、Web、TK8710 应用升级。制作端运行于 Ubuntu WSL，安装端使用板上 SWUpdate 2023.12。

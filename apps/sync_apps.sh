@@ -58,11 +58,13 @@ filters=(
 )
 echo "App sync source: $source_apps"
 echo "App sync destination: $destination"
+[[ -f "$source_apps/stage_tk8710app.sh" ]] || fail "missing stage_tk8710app.sh"
 if (( dry_run )); then
     for module in "${modules[@]}"; do
         rsync -rcn --delete-delay --itemize-changes "${filters[@]}" \
             "$source_apps/$module/" "$destination/$module/"
     done
+    rsync -rcn --itemize-changes "$source_apps/stage_tk8710app.sh" "$destination/"
     echo "App sync preview complete; no files changed."
     exit 0
 fi
@@ -82,6 +84,8 @@ for module in "${modules[@]}"; do
         "$source_apps/$module/" "$destination/$module/")
     [[ -z "$remaining" ]] || fail "verification differs for $module; see $backup"
 done
+rsync -rct --backup --backup-dir="$backup/files" --itemize-changes \
+    "$source_apps/stage_tk8710app.sh" "$destination/" >> "$backup/changes.txt"
 echo "App sync verified: ${#modules[@]} modules; changes: $backup/changes.txt"
 sha256sum "$source_apps/mqtt/src/main.c" "$destination/mqtt/src/main.c"
 sha256sum "$source_apps/tk8710app/tk8710_gw" "$destination/tk8710app/tk8710_gw"

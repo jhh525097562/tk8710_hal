@@ -1,0 +1,4 @@
+PyQt5==5.15.11
+paramiko==4.0.0
+matplotlib==3.9.4
+pyinstaller

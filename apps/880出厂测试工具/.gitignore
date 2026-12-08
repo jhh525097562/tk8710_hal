@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+records/
+station.json
+adb_vendor_key*
+.tkg880-factory.lock
+gateway_known_hosts
+tunnel_known_hosts/

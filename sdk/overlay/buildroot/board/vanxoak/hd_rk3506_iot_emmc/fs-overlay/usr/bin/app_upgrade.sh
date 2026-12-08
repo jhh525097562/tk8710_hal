@@ -6,7 +6,8 @@ BASE="$ROOT/userdata/.app-upgrade"
 TX="$BASE/transaction"
 MAINT="$ROOT/var/run/app-upgrade-maintenance"
 LOCK="$ROOT/var/run/app-upgrade-lock"
-NAMES="mqtt_bridge web_server tk8710_gw"
+BASE_NAMES="mqtt_bridge web_server tk8710_gw"
+NAMES="$BASE_NAMES Test8710RFTxTone Test8710RxSensitivity Test8710W_R_Reg factory_acm factory_desense"
 log() { echo "[app-upgrade] $*"; }
 phase() { printf '%s\n' "$1" > "$TX/phase.tmp"; sync; mv "$TX/phase.tmp" "$TX/phase"; sync; }
 stop_apps() {
@@ -54,7 +55,13 @@ recover() {
         case "$state" in
         prepared|applying)
             log "Recovering interrupted transaction ($state)"
-            for name in $NAMES; do
+            restore_names=$BASE_NAMES
+            if [ -f "$TX/backup/rf-tools-v1" ]; then restore_names=$NAMES; fi
+            for name in $restore_names; do
+                if [ -f "$TX/backup/$name.absent" ]; then
+                    rm -f "$ROOT/userdata/$name" || return 1
+                    continue
+                fi
                 test -f "$TX/backup/$name" || return 1
                 cp -p "$TX/backup/$name" "$ROOT/userdata/.$name.restore" || return 1
                 mv "$ROOT/userdata/.$name.restore" "$ROOT/userdata/$name" || return 1
@@ -76,6 +83,8 @@ preinst)
     [ -z "$ROOT" ] && {
         [ "$(uname -m)" = armv7l ] || exit 1
         tr '\000' '\n' < /proc/device-tree/compatible | grep -q 'rockchip,rk3506' || exit 1
+        grep -q 'rf-debug-supervisor-v1' /usr/bin/tdaemon_proc.sh || { log 'RF debug base firmware required'; exit 1; }
+        grep -q 'rf-tools-v1' /usr/bin/app_upgrade.sh || { log 'RF debug recovery firmware required'; exit 1; }
     }
     command -v sha256sum >/dev/null
     test -f "$ROOT/etc/device_version.json"
@@ -105,7 +114,15 @@ postinst)
         for name in $NAMES metadata; do /lib/ld-linux-armhf.so.3 --list "./$name" >/dev/null; done
     fi
     # All payloads have arrived before creating rollback state or stopping services.
-    for name in $NAMES; do test -f "$ROOT/userdata/$name"; cp -p "$ROOT/userdata/$name" "$TX/backup/$name"; done
+    for name in $NAMES; do
+        if [ -f "$ROOT/userdata/$name" ]; then
+            cp -p "$ROOT/userdata/$name" "$TX/backup/$name"
+        else
+            case " $BASE_NAMES " in *" $name "*) exit 1;; esac
+            touch "$TX/backup/$name.absent"
+        fi
+    done
+    touch "$TX/backup/rf-tools-v1"
     cp -p "$ROOT/etc/device_version.json" "$TX/backup/device_version.json"
     chmod 755 metadata
     ./metadata "$ROOT/etc/device_version.json" "$TX/new-device-version.json" "${PACKAGE_VERSION:?}"
@@ -113,6 +130,19 @@ postinst)
     touch "$MAINT"; sync
     # Give the daemon an opportunity to leave a network/proc tick already in flight.
     [ -n "$ROOT" ] || sleep 5
+    if [ -z "$ROOT" ] && [ -d /run/rf-debug ]; then
+        exec 8>/run/rf-debug/job.lock
+        rf_wait=0
+        until flock -n 8; do
+            [ "$rf_wait" -lt 15 ] || { log 'RF debug still active'; exit 1; }
+            sleep 1
+            rf_wait=$((rf_wait + 1))
+        done
+        if [ -e /run/rf-debug/manual ]; then
+            log 'Exit manual RF mode before upgrading'
+            exit 1
+        fi
+    fi
     stop_apps
     phase applying
     for name in $NAMES; do
