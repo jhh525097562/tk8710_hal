@@ -1,0 +1,378 @@
+<style>
+.debug-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:12px 0}
+.debug-fields label {display:grid;gap:4px}
+.debug-fields .form-input {width:100%;max-width:none;box-sizing:border-box}
+.debug-output {max-height:20rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f7fb;padding:12px}
+.debug-chart {display:block;width:100%;max-width:850px;height:auto}
+.debug-chart[hidden] {display:none}
+#debug-scatter {max-width:640px}
+.debug-scan-plot {position:relative;max-width:850px}
+.debug-scan-point {position:absolute;pointer-events:none;width:9px;height:9px;box-sizing:border-box;border:2px solid white;border-radius:50%;background:#1764a0;box-shadow:0 0 0 1px #1764a0;transform:translate(-50%,-50%)}
+.debug-scan-tip {position:absolute;pointer-events:none;padding:6px 9px;border-radius:4px;background:#263950;color:white;font-size:12px;line-height:1.5;white-space:pre;box-shadow:0 2px 6px #0003}
+.debug-actions {display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+</style>
+<section class="panel">
+  <div class="panel-header">工作模式</div>
+  <div class="panel-body">
+    <label><input type="checkbox" id="debug-manual" disabled> 手动配置</label>
+    <span id="debug-status" role="status">读取中…</span>
+    <form id="debug-form">
+      <fieldset id="debug-fields" disabled>
+        <div class="debug-fields">
+          <label>模式<select id="debug-mode" class="form-input">
+            <option value="normal">正常工作</option><option value="tx">发送功率测试</option>
+            <option value="rx">接收灵敏度测试</option><option value="reg">寄存器测试</option>
+            <option value="acm">互易性校准</option><option value="scan">扫频测试</option>
+          </select></label>
+        </div>
+        <div id="debug-params" class="debug-fields"></div>
+        <div id="debug-rates"></div>
+        <div class="debug-actions"><button class="btn" type="submit">应用或开始</button></div>
+      </fieldset>
+    </form>
+    <button class="btn" id="debug-stop" disabled>停止任务</button>
+    <details><summary>任务输出</summary><pre class="debug-output" id="debug-output"></pre></details>
+  </div>
+</section>
+<section class="panel">
+  <div class="panel-header">NS 配置与心跳</div>
+  <div class="panel-body">
+    <details open><summary>最近接收的 NS 配置</summary><pre class="debug-output" id="debug-ns"></pre></details>
+    <details open><summary>TK8710 已生效配置</summary><pre class="debug-output" id="debug-applied"></pre></details>
+    <details><summary>最近提交 MQTT 发布的心跳</summary><pre class="debug-output" id="debug-heartbeat"></pre><pre class="debug-output" id="debug-heartbeat-raw"></pre></details>
+  </div>
+</section>
+<section class="panel">
+  <div class="panel-header">最近一次完整扫频</div>
+  <div class="panel-body">
+    <div id="debug-scan-info">暂无结果</div>
+    <div class="debug-scan-plot">
+      <canvas id="debug-scan" class="debug-chart" width="850" height="320" hidden></canvas>
+      <span id="debug-scan-point" class="debug-scan-point" aria-hidden="true" hidden></span>
+      <div id="debug-scan-tip" class="debug-scan-tip" role="tooltip" hidden></div>
+    </div>
+  </div>
+</section>
+<section class="panel">
+  <div class="panel-header">最近一次完整互易性校准</div>
+  <div class="panel-body">
+    <div id="debug-acm-info">暂无结果</div>
+    <label id="debug-acm-select-label" hidden>测试频点 <select id="debug-acm-select"></select></label>
+    <canvas id="debug-scatter" class="debug-chart" width="640" height="636" hidden></canvas>
+    <canvas id="debug-variance" class="debug-chart" width="850" height="320" hidden></canvas>
+  </div>
+</section>
+<section class="panel">
+  <div class="panel-header">射频统计</div>
+  <div class="panel-body">
+    <p id="debug-counters">读取中…</p>
+    <button class="btn" id="debug-clear">清零</button>
+  </div>
+</section>
+<script>
+(() => {
+  const el = id => document.getElementById('debug-' + id);
+  const groups = [470300000,472800000,470800000,473300000,471300000,473800000,471800000,474300000,472300000,474800000];
+  const colors = ['#1764a0','#bb5018','#188053','#8157a6','#ab315c','#127382','#82620d','#4b576b'];
+  const sequence = n => Array.from({length:n}, (_, i) => i);
+  const choices = options => options.map(v => Array.isArray(v) ? v : [v, v]);
+  let acmData, resultStamp = {}, posted = false, summary = {};
+
+  function field(parent, name, label, params) {
+    const wrapper = document.createElement('label');
+    wrapper.textContent = label;
+    const input = document.createElement(Array.isArray(params) ? 'select' : 'input');
+    input.className = 'form-input';
+    input.name = name;
+    if (Array.isArray(params)) choices(params).forEach(([value, text]) => input.add(new Option(text, value)));
+    else Object.assign(input, {required:true}, params);
+    wrapper.append(input);
+    parent.append(wrapper);
+    return input;
+  }
+  const number = (min, max, value) => ({type:'number', min, max, value, step:1});
+  function renderFields() {
+    const params = el('params'), rates = el('rates'), mode = el('mode').value;
+    params.replaceChildren();
+    rates.replaceChildren();
+    const add = (name, label, values) => field(params, name, label, values);
+    if (mode === 'normal') {
+      const group = add('group','主信道组',sequence(10).map(i => i+1));
+      const channel = add('channel','次信道',sequence(8).map(i => i+1));
+      const output = document.createElement('output');
+      const update = () => {
+        const hz = groups[group.value-1] + (channel.value-1)*5000000;
+        output.textContent = '表定 ' + hz + ' Hz · 下发 ' + (hz+8000) + ' Hz';
+      };
+      group.onchange = channel.onchange = update;
+      params.append(output);
+      update();
+      add('slot_cfg','时隙结构',[[0,'BCN+BRD+UP+DOWN']]);
+      add('tdd_num','TDD 数量',number(1,255,1));
+      add('nwk_num','网络编号',number(0,31,1));
+      add('gps_enable','GPS 同步',[[1,'打开'],[0,'关闭']]);
+      const count = add('rate_num','速率种类',[1,2,3,4]);
+      const renderRates = () => {
+        rates.replaceChildren();
+        sequence(Number(count.value)).forEach(i => {
+          const row = document.createElement('div');
+          row.className = 'debug-fields';
+          const selector = field(row,'rate_'+i,'速率 '+(i+1),[5,6,7,8,9,10,11,18].map((n,index) => [index,'模式 '+n]));
+          selector.value = String(i === 0 ? 3 : i-1);
+          field(row,'up_'+i,'上行长度（包块）',number(0,16,2));
+          field(row,'down_'+i,'下行长度（包块）',number(0,16,2));
+          rates.append(row);
+        });
+      };
+      count.onchange = renderRates;
+      renderRates();
+    } else if (mode === 'tx' || mode === 'rx') {
+      add('rf_mode','模式',[5,6,7,8,9,10,11,18]).value = '6';
+      add('freq','射频中心频率（Hz）',number(470000000,510000000,509100000));
+      if (mode === 'tx') add('gain','TX Gain',number(0,255,46));
+    } else if (mode === 'reg') {
+      const op = add('op','操作',[['selftest','一键自测'],['read','读取'],['write','写入并回读']]);
+      const space = add('space','寄存器类型',[['global','全局'],['rf','RF']]);
+      const antenna = add('antenna','RF 通道',sequence(8));
+      const hex = {type:'text', pattern:'(?:0[xX])?[0-9a-fA-F]{1,8}', value:'0x0'};
+      const address = add('address','地址（十六进制）',hex);
+      const value = add('value','写入值（十六进制）',hex);
+      const toggle = (control, hidden) => {
+        control.disabled = hidden;
+        control.parentElement.style.display = hidden ? 'none' : '';
+      };
+      const update = () => {
+        toggle(space,op.value==='selftest');
+        toggle(address,op.value==='selftest');
+        toggle(antenna,op.value==='selftest'||space.value!=='rf');
+        toggle(value,op.value!=='write');
+      };
+      op.onchange = space.onchange = update;
+      update();
+    } else if (mode === 'acm') {
+      add('frequency','测试频点',[[0,'全部频点'],[1,'470 MHz'],[2,'490 MHz'],[3,'509 MHz']]);
+    } else if (mode === 'scan') {
+      add('start','起始频率（Hz）',number(470000000,510000000,470000000));
+      add('end','终止频率（Hz）',number(470000000,510000000,510000000));
+      add('step','步进',[[0,'62.5 kHz'],[1,'125 kHz'],[2,'250 kHz'],[3,'500 kHz']]).value='1';
+      add('rounds','扫频次数',number(1,10,1));
+    }
+  }
+  function requestBody() {
+    const mode = el('mode').value;
+    const data = new FormData(el('form'));
+    const result = {mode};
+    for (const [key,value] of data) {
+      if (key === 'op' || key === 'space') result[key] = value;
+      else if (key === 'address' || key === 'value') result[key] = parseInt(value,16);
+      else if (!/^(rate_|up_|down_)/.test(key)) result[key] = Number(value);
+    }
+    if (mode === 'normal') {
+      result.rate_cfgs = sequence(Number(data.get('rate_num'))).map(i => ({
+        rate:Number(data.get('rate_'+i)),uplink_pkt:Number(data.get('up_'+i)),downlink_pkt:Number(data.get('down_'+i))
+      }));
+    }
+    return result;
+  }
+  async function get(path) {
+    const res = await fetch(path,{cache:'no-store'});
+    if (!res.ok) throw new Error('读取失败');
+    return res.json();
+  }
+  async function submit(body) {
+    posted = true;
+    controls();
+    try {
+      const res = await fetch('/api/debug/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message);
+      el('status').textContent = data.message;
+      await poll();
+    } catch (e) {
+      el('status').textContent = e.message;
+    } finally {
+      posted = false;
+      controls();
+    }
+  }
+  function controls() {
+    const busy = ['starting','running'].includes(summary.state);
+    if (!posted) el('manual').checked = Boolean(summary.manual);
+    el('manual').disabled = posted || !summary.available || (busy && !summary.manual);
+    el('fields').disabled = posted || !summary.manual || busy;
+    el('stop').disabled = posted || !summary.manual || !busy;
+  }
+  async function poll() {
+    summary = await get('/api/debug/status');
+    controls();
+    const labels = {starting:'正在切换',running:'执行中',completed:'已完成',stopped:'已停止',failed:'操作失败',idle:'待命'};
+    el('status').textContent = !summary.available ? '调试守护未就绪' :
+      (summary.manual ? '手动配置' : 'NS 管理') + ' · ' + (labels[summary.state] || '待命') +
+      (summary.total ? ' ' + summary.done + ' / ' + summary.total : '');
+    const pretty = x => x ? JSON.stringify(x,null,2) : '暂无数据';
+    el('ns').textContent = pretty(summary.ns_config);
+    el('applied').textContent = pretty(summary.applied);
+    const hb = summary.heartbeat;
+    el('heartbeat').textContent = hb ? new Date(hb.timestamp*1000).toLocaleString()+'\n'+pretty(hb.payload) : '暂无数据';
+    el('heartbeat-raw').textContent = hb ? hb.raw : '';
+    el('output').textContent = summary.output || '';
+  }
+  function chart(id, series, labels, {bars = false, axisRange, threshold} = {}) {
+    const cv = el(id), ctx = cv.getContext('2d'), w = cv.width, h = cv.height;
+    cv.hidden = false;
+    const all = series.flatMap(s => s.data);
+    if (!all.length) return;
+    const bounds = component => {
+      const values = all.map(p => p[component]);
+      if (component === 1 && threshold !== undefined)
+        return [0, Math.max(threshold, ...values) * 1.2];
+      const lo = Math.min(...values, ...(bars && component===1 ? [0] : []));
+      const hi = Math.max(...values);
+      const pad = hi===lo ? (lo===0 ? 1 : Math.abs(lo)*0.01) : (hi-lo)*0.06;
+      return [lo-pad,hi+pad];
+    };
+    const [x0,x1] = axisRange || bounds(0), [y0,y1] = axisRange || bounds(1);
+    const left = 90, top = 60;
+    const plotSide = Math.min(w-120,h-116);
+    const plotWidth = axisRange ? plotSide : w-120;
+    const plotHeight = axisRange ? plotSide : h-116;
+    const right = left + plotWidth, bottom = top + plotHeight;
+    const x = value => left + (value-x0)/(x1-x0)*plotWidth;
+    const y = value => bottom - (value-y0)/(y1-y0)*plotHeight;
+    ctx.clearRect(0,0,w,h);
+    ctx.font = '13px sans-serif';
+    ctx.strokeStyle = '#dbe4ee';
+    ctx.fillStyle = '#344559';
+    ctx.fillText(labels[0],90,22);
+    ctx.fillText(labels[2],90,43);
+    for (let i=0;i<=4;i++) {
+      const yt = y0+(y1-y0)*i/4, xt = x0+(x1-x0)*i/4;
+      ctx.beginPath(); ctx.moveTo(left,y(yt)); ctx.lineTo(right,y(yt));
+      if (axisRange) {
+        ctx.moveTo(x(xt),top);
+        ctx.lineTo(x(xt),bottom);
+      }
+      ctx.stroke();
+      ctx.fillText(Number(yt.toPrecision(4)).toString(),6,y(yt)+4);
+      if (!bars) ctx.fillText(Number(xt.toPrecision(5)).toString(),x(xt)-14,bottom+23);
+    }
+    ctx.fillText(labels[1],w-74,h-8);
+    const legendStep = Math.min(81,(w-153)/series.length);
+    series.forEach((s,j) => {
+      ctx.fillStyle = ctx.strokeStyle = colors[j % colors.length];
+      ctx.fillText(s.name,94+j*legendStep,h-9);
+      if (bars) s.data.forEach(([a,b]) => {
+        const base = x(a);
+        ctx.fillRect(base-15+j*15,y(b),13,Math.max(1,y(0)-y(b)));
+        if (!j) ctx.fillText(String(a),base-4,h-33);
+      });
+      else if (series.length===1) {
+        ctx.beginPath();
+        s.data.forEach(([a,b],i) => i ? ctx.lineTo(x(a),y(b)) : ctx.moveTo(x(a),y(b)));
+        if (s.data.length === 1) ctx.arc(x(s.data[0][0]),y(s.data[0][1]),3,0,7);
+        ctx.stroke();
+      } else {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left,top,plotWidth,plotHeight);
+        ctx.clip();
+        s.data.forEach(([a,b]) => {ctx.beginPath();ctx.arc(x(a),y(b),2.4,0,7);ctx.fill();});
+        ctx.restore();
+      }
+    });
+    if (threshold !== undefined) {
+      const level = y(threshold);
+      ctx.save();
+      ctx.strokeStyle = ctx.fillStyle = '#b42318';
+      ctx.setLineDash([6,4]);
+      ctx.beginPath();
+      ctx.moveTo(left,level);
+      ctx.lineTo(right,level);
+      ctx.stroke();
+      ctx.textAlign = 'right';
+      ctx.fillText('门限 ' + threshold,right-4,level-6);
+      ctx.restore();
+    }
+    return {left,top,right,bottom,x,y};
+  }
+  function enableScanHover(points, plot) {
+    const canvas = el('scan'), marker = el('scan-point'), tip = el('scan-tip');
+    const hide = () => { marker.hidden = tip.hidden = true; };
+    hide();
+    canvas.onpointerleave = hide;
+    canvas.onpointermove = event => {
+      if (!plot) return;
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = rect.width / canvas.width, scaleY = rect.height / canvas.height;
+      const mouseX = (event.clientX - rect.left) / scaleX;
+      const mouseY = (event.clientY - rect.top) / scaleY;
+      if (mouseX < plot.left || mouseX > plot.right || mouseY < plot.top || mouseY > plot.bottom) {
+        hide();
+        return;
+      }
+      const [frequency, noise] = points.reduce((closest, point) =>
+        Math.abs(plot.x(point[0]) - mouseX) < Math.abs(plot.x(closest[0]) - mouseX) ? point : closest);
+      const left = plot.x(frequency) * scaleX, top = plot.y(noise) * scaleY;
+      marker.style.left = left + 'px';
+      marker.style.top = top + 'px';
+      marker.hidden = false;
+      tip.textContent = '频率 ' + frequency + ' MHz\n噪声 ' + noise.toFixed(2) + ' dBm/Hz';
+      tip.hidden = false;
+      const maximumLeft = Math.max(0, rect.width - tip.offsetWidth);
+      tip.style.left = Math.min(left + 12, maximumLeft) + 'px';
+      tip.style.top = (top >= tip.offsetHeight + 8 ? top - tip.offsetHeight - 8 : top + 8) + 'px';
+    };
+  }
+  function acmCharts() {
+    const row = acmData.frequencies[Number(el('acm-select').value)];
+    el('acm-info').textContent = new Date(acmData.timestamp*1000).toLocaleString()+' · '+row.count+'/100 组';
+    chart('scatter',row.channels.map((c,i) => ({name:'通道 '+i,data:c.points})),['I/Q 散点','I','Q'],{axisRange:[-2,2]});
+    chart('variance',sequence(2).map(k => ({name:k?'Q':'I',data:row.channels.map((c,i)=>[i,c.variance[k]])})),
+      ['I/Q 样本方差','通道','方差'],{bars:true,threshold:0.01});
+  }
+  async function results() {
+    const [scan,acm] = await Promise.all([get('/api/debug/scan'),get('/api/debug/acm')]);
+    if (scan && resultStamp.scan!==scan.timestamp) {
+      resultStamp.scan=scan.timestamp;
+      el('scan-info').textContent = new Date(scan.timestamp*1000).toLocaleString() + ' · ' + scan.rounds + ' 轮';
+      const points = scan.points.map(([hz,noise]) => [hz/1000000,noise]);
+      const plot = chart('scan',[{name:'平均',data:points}],['平均噪声','MHz','dBm/Hz']);
+      enableScanHover(points, plot);
+    }
+    if (acm && resultStamp.acm!==acm.timestamp) {
+      resultStamp.acm=acm.timestamp;
+      acmData=acm;
+      el('acm-select').replaceChildren(...acm.frequencies.map((r,i)=>new Option(r.freq/1000000+' MHz',i)));
+      el('acm-select-label').hidden=false;
+      acmCharts();
+    }
+  }
+  async function counters() {
+    const res = await get('/api/rf_stats');
+    const d = res.data || {};
+    el('counters').textContent = 'MQTT 下行 '+(d.mqtt_sub_msg_count??'--')+' · SPI 上行 '+(d.spi_data_total_count??'--');
+  }
+  el('mode').onchange = renderFields;
+  el('manual').onchange = e => submit({mode:e.target.checked?'manual':'ns'});
+  el('stop').onclick = () => submit({mode:'stop'});
+  el('form').onsubmit = e => { e.preventDefault(); submit(requestBody()); };
+  el('acm-select').onchange = acmCharts;
+  el('clear').onclick = async () => {
+    const res = await fetch('/api/rf_stats/reset',{method:'POST'});
+    if (res.ok) await counters();
+    else el('counters').textContent='清零失败';
+  };
+  renderFields();
+  let tick = 0;
+  async function refresh() {
+    try {
+      if (!posted) await poll();
+      if (++tick%3===1) await Promise.all([results(),counters()]);
+    } catch (e) {
+      if (!posted) el('status').textContent = '读取调试状态失败';
+    }
+    setTimeout(refresh,1000);
+  }
+  refresh();
+})();
+</script>

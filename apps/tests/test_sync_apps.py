@@ -26,6 +26,7 @@ class SyncAppsTest(unittest.TestCase):
             (self.destination / module).mkdir()
         for relative in ("mqtt/src/main.c", "webserver/src/main.c", "tk8710app/tk8710_gw"):
             self.write(self.source / relative, "new data")
+        self.write(self.source / "stage_tk8710app.sh", "#!/bin/bash\n# stage fixture\n")
 
     def write(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +62,8 @@ class SyncAppsTest(unittest.TestCase):
         backup = next((self.sdk / "output").glob("app-sync-backup-*"))
         self.assertEqual((backup / "files/mqtt/src/main.c").read_text(), "old data")
         self.assertEqual((backup / "files/mqtt/src/deleted.c").read_text(), "removed source")
+        self.assertEqual((self.destination / "stage_tk8710app.sh").read_text(),
+                         (self.source / "stage_tk8710app.sh").read_text())
         self.assertEqual(self.run_sync().returncode, 0)
 
     def test_preview_does_not_change_or_create_files(self):
@@ -68,6 +71,20 @@ class SyncAppsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.sdk / "output").exists())
         self.assertFalse((self.destination / "mqtt/src/main.c").exists())
+        self.assertFalse((self.destination / "stage_tk8710app.sh").exists())
+
+    def test_missing_stage_script_fails_before_any_copy(self):
+        (self.source / "stage_tk8710app.sh").unlink()
+        result = self.run_sync()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.destination / "mqtt/src/main.c").exists())
+
+    def test_stage_update_is_backed_up(self):
+        self.write(self.destination / "stage_tk8710app.sh", "old stage")
+        result = self.run_sync()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = next((self.sdk / "output").glob("app-sync-backup-*"))
+        self.assertEqual((backup / "files/stage_tk8710app.sh").read_text(), "old stage")
 
     def test_missing_module_fails_before_any_copy(self):
         (self.source / "watchdog").rmdir()

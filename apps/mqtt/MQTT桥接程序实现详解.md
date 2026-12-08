@@ -563,3 +563,38 @@ TK8710：进入tk8710_hal_v1.6，加载交叉编译环境后执行 `bash cmake/b
 板端验收脚本：tests/board_scan_e2e.py，参数--host、--gateway、--mqtt、--output，增加--extended验证独立Broker断网/重连、MQTT重启补发、ACK停止重发和Web再扫频。脚本临时暂停守护、替换运行时MQTT配置；结束恢复配置/原实例，新业务二进制只上传测试目录。
 
 源文件：src/ns_scan_protocol.c负责协议与严格结果解析，src/ns_scan_manager.c负责持久化和状态机；TK8710侧为src/tk8710_scan_ipc_server.c及test/example/tk8710_gw.c。
+
+## 14. NS 唤醒发送
+
+NS 向现有 `sub_topic` 以 QoS 1、retain=false 发布一次性请求。
+
+```json
+{"request_id":"wake-001","set":{"wakeup":{"freq_hz":492300000,"mode":3,"duration_ms":5000,"wakeup_id":222}}}
+```
+
+| 字段 | JSON 类型 | 约束 |
+| --- | --- | --- |
+| `request_id` | string | 1～48 字符，仅 ASCII 字母、数字、下划线、连字符 |
+| `set.wakeup.freq_hz` | integer | 470000000～510000000 Hz，包含端点 |
+| `set.wakeup.mode` | integer | 1～3 |
+| `set.wakeup.duration_ms` | integer | 1～16777215 ms |
+| `set.wakeup.wakeup_id` | integer | 0～255 |
+
+所有字段必填，`set` 只包含 `wakeup`。MQTT 桥拒绝 Broker 标记为 retained 的投递。网关仅在业务运行时受理唤醒，并与 NS/Web 扫频互斥。
+
+网关在现有 `pub_topic` 以 QoS 1 回传受理状态和最终结果。
+
+```json
+{"wakeup_ack":{"request_id":"wake-001","state":"accepted"}}
+{"wakeup_result":{"request_id":"wake-001","state":"completed","recovery":"ns"}}
+```
+
+- `wakeup_ack.state` 为 `accepted`、`busy` 或 `rejected`。`accepted` 表示已受理任务，发送与恢复结果见 `wakeup_result`。
+- `wakeup_result.state` 为 `completed` 或 `failed`。`completed` 表示 Driver 确认发送完成，且网关已恢复业务。终端唤醒由终端独立确认。
+- `recovery` 为 `ns`、`cached` 或 `none`，分别表示使用最新 NS 配置恢复、使用缓存配置恢复、业务未恢复。
+- 拒绝或失败可带 `error_code`。参数及传输错误为 `invalid_request`、`retained_request`、`mixed_set`、`ipc_send_failed`。受理错误为 `gateway_not_running`、`radio_busy`、`request_id_conflict`。执行错误为 `wakeup_start_failed`、`wakeup_send_failed`、`wakeup_timeout`、`wakeup_stop_failed`、`restore_failed`。
+- 结果未收到时，NS 可用原 ID 和原参数重投。网关内存保留最近 32 个已受理请求，同 ID 同参数回复已有状态或结果，同 ID 不同参数拒绝。网关重启或记录被淘汰后，该 ID 可再次执行。
+
+发送阶段采用本地同步，不等待 GPS 搜星和 PPS。Driver 停止后，网关发出 `{"get":{"config":true}}` 并每 10 秒重试。首次响应即使与旧配置完全相同，也会重新初始化 HAL。30 秒超时后先恢复最后一次成功应用的配置，继续请求 NS。恢复时以实际采用配置的 `gps_enable` 为准。即使唤醒发送失败，网关仍尝试恢复业务。
+
+IPC 沿用原共享内存通道，唤醒请求和应答的消息类型分别为 7 和 8，配置刷新复用原配置请求消息并使用 `req_data_type=2`。启用唤醒前需配套升级 `mqtt_bridge` 和 `tk8710_gw`。

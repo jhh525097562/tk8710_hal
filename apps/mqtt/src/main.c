@@ -21,6 +21,7 @@
 #include "mac_msg_parser.h"
 #include "file_logger.h"
 #include "ns_scan_manager.h"
+#include "tk8710_wakeup_ipc.h"
 #include "gps_info.h"
 #include "mqtt_status.h"
 
@@ -42,6 +43,31 @@
 #define MQTT_STATS_FILE "/var/run/mqtt_stats.json"
 #define MQTT_STATS_TMP_FILE "/var/run/mqtt_stats.tmp"
 #define MQTT_STATS_WRITE_INTERVAL_MS 1000ULL
+#define WEB_DEBUG_RUN "/run/rf-debug"
+
+static int web_debug_manual(void)
+{
+    return access(WEB_DEBUG_RUN "/manual", F_OK) == 0;
+}
+
+static void web_debug_snapshot(const char *name, const char *raw, const char *gateway_id)
+{
+    struct json_object *payload = json_tokener_parse(raw);
+    if (!payload) return;
+    struct json_object *obj = json_object_new_object();
+    if (!obj) { json_object_put(payload); return; }
+    json_object_object_add(obj, "timestamp", json_object_new_int64(time(NULL)));
+    json_object_object_add(obj, "gateway_id", json_object_new_string(gateway_id));
+    json_object_object_add(obj, "raw", json_object_new_string(raw));
+    json_object_object_add(obj, "payload", payload);
+    char path[128], tmp[128];
+    snprintf(path, sizeof(path), WEB_DEBUG_RUN "/%s.json", name);
+    snprintf(tmp, sizeof(tmp), WEB_DEBUG_RUN "/%s.%ld.tmp", name, (long)getpid());
+    if (json_object_to_file_ext(tmp, obj, JSON_C_TO_STRING_PLAIN) == 0)
+        (void)rename(tmp, path);
+    unlink(tmp);
+    json_object_put(obj);
+}
 #define MQTT_FILE_LOG "/var/log/mqtt_bridge.log"
 #define POWER_GPIO_CHIP_NAME "gpiochip1"
 #define POWER_GPIO_OFFSET 17
@@ -67,6 +93,7 @@ typedef struct {
     ipc_smp_handle_t *ch_mqtt_to_spi;
     ipc_smp_handle_t *ch_spi_to_mqtt;
     pthread_mutex_t tx_lock;
+    pthread_mutex_t config_lock;
     pthread_mutex_t led_lock;
     pthread_mutex_t stats_lock;
     time_t last_heartbeat_time;
@@ -645,6 +672,104 @@ static int send_mqtt_payload_to_spi(AppContext *ctx, const void *buf, uint32_t l
     return rc;
 }
 
+static void publish_wakeup_reply(AppContext *ctx, const WakeupReply *reply)
+{
+    static const char *const states[] = {
+        NULL, "accepted", "busy", "rejected", "completed", "failed"
+    };
+    static const char *const errors[] = {
+        NULL, "invalid_request", "retained_request", "mixed_set", "ipc_send_failed",
+        "gateway_not_running", "radio_busy", "request_id_conflict", "wakeup_start_failed",
+        "wakeup_send_failed", "wakeup_timeout", "wakeup_stop_failed", "restore_failed"
+    };
+    static const char *const recovery[] = { "none", "ns", "cached" };
+    if (reply->state == 0 || reply->state >= sizeof(states) / sizeof(states[0]) ||
+        reply->error >= sizeof(errors) / sizeof(errors[0]) ||
+        reply->recovery >= sizeof(recovery) / sizeof(recovery[0]) ||
+        (reply->request_id[0] != '\0' && !WakeupRequestIdValid(reply->request_id))) return;
+
+    int terminal = reply->state == WAKEUP_COMPLETED || reply->state == WAKEUP_FAILED;
+    struct json_object *root = json_object_new_object();
+    struct json_object *body = json_object_new_object();
+    if (root == NULL || body == NULL) {
+        json_object_put(root);
+        json_object_put(body);
+        return;
+    }
+    json_object_object_add(root, terminal ? "wakeup_result" : "wakeup_ack", body);
+    json_object_object_add(body, "request_id", json_object_new_string(reply->request_id));
+    json_object_object_add(body, "state", json_object_new_string(states[reply->state]));
+    if (terminal) {
+        json_object_object_add(body, "recovery", json_object_new_string(recovery[reply->recovery]));
+    }
+    if (reply->error != WAKEUP_ERROR_NONE) {
+        json_object_object_add(body, "error_code", json_object_new_string(errors[reply->error]));
+    }
+    const char *payload = json_object_to_json_string(root);
+    if (ctx->config.pub_topic[0] != '\0' && payload != NULL) {
+        int ret = mosquitto_publish(ctx->mosq, NULL, ctx->config.pub_topic,
+                                    (int)strlen(payload), payload, 1, false);
+        if (ret != MOSQ_ERR_SUCCESS) {
+            app_logf(stderr, APP_LOG_WARN, "wakeup reply publish failed: %s\n",
+                     mosquitto_strerror(ret));
+        }
+    }
+    json_object_put(root);
+}
+
+static int wakeup_json_uint(struct json_object *body, const char *key, uint32_t *out)
+{
+    struct json_object *item;
+    if (!json_object_object_get_ex(body, key, &item) ||
+        !json_object_is_type(item, json_type_int)) return 0;
+    int64_t value = json_object_get_int64(item);
+    if (value < 0 || value > UINT32_MAX) return 0;
+    *out = (uint32_t)value;
+    return 1;
+}
+
+static int handle_wakeup_message(AppContext *ctx, struct json_object *root, int retained)
+{
+    struct json_object *set;
+    struct json_object *body;
+    struct json_object *id;
+    WakeupRequest request = { .msg_type = IPC_WAKEUP_REQUEST };
+    WakeupReply reply = { .msg_type = IPC_WAKEUP_REPLY, .state = WAKEUP_REJECTED };
+
+    if (!json_object_object_get_ex(root, "set", &set) ||
+        !json_object_object_get_ex(set, "wakeup", &body)) return 0;
+
+    if (json_object_object_get_ex(root, "request_id", &id) &&
+        json_object_is_type(id, json_type_string)) {
+        const char *text = json_object_get_string(id);
+        size_t len = (size_t)json_object_get_string_len(id);
+        if (len <= WAKEUP_REQUEST_ID_MAX && strlen(text) == len &&
+            WakeupRequestIdValid(text)) {
+            memcpy(request.request_id, text, len + 1);
+        }
+    }
+    memcpy(reply.request_id, request.request_id, sizeof(reply.request_id));
+    if (retained) {
+        reply.error = WAKEUP_ERROR_RETAINED;
+    } else if (json_object_object_length(set) != 1) {
+        reply.error = WAKEUP_ERROR_MIXED_SET;
+    } else if (!json_object_is_type(body, json_type_object) ||
+               !wakeup_json_uint(body, "freq_hz", &request.freq_hz) ||
+               !wakeup_json_uint(body, "mode", &request.mode) ||
+               !wakeup_json_uint(body, "duration_ms", &request.duration_ms) ||
+               !wakeup_json_uint(body, "wakeup_id", &request.wakeup_id) ||
+               !WakeupRequestValid(&request)) {
+        reply.error = WAKEUP_ERROR_INVALID_REQUEST;
+    } else if (send_mqtt_payload_to_spi(ctx, &request, sizeof(request)) != IPC_SMP_OK) {
+        reply.error = WAKEUP_ERROR_IPC;
+    } else {
+        mqtt_led_mark_txrx(ctx);
+        return 1;
+    }
+    publish_wakeup_reply(ctx, &reply);
+    return 1;
+}
+
 static GwBatchDataUp_t g_spi_batch_rx;
 
 static void on_connect(struct mosquitto *mosq, void *obj, int rc) {
@@ -661,7 +786,9 @@ static void on_connect(struct mosquitto *mosq, void *obj, int rc) {
     }
 
     int mid = -1;
-    rc = mosquitto_subscribe(mosq, &mid, ctx->config.sub_topic, ctx->config.qos);
+    /* The shared downlink topic also carries QoS 1 scan and wakeup commands. */
+    int sub_qos = ctx->config.qos < 1 ? 1 : ctx->config.qos;
+    rc = mosquitto_subscribe(mosq, &mid, ctx->config.sub_topic, sub_qos);
     mqtt_status_subscribe(mid, rc);
     if (rc != MOSQ_ERR_SUCCESS) {
         app_logf(stderr, APP_LOG_ERROR, "subscribe %s failed: %s\n", ctx->config.sub_topic, mosquitto_strerror(rc));
@@ -671,8 +798,6 @@ static void on_connect(struct mosquitto *mosq, void *obj, int rc) {
 
     send_heartbeat(ctx);
     ctx->last_heartbeat_time = time(NULL);
-    ctx->config_ack_received = 0;
-    ctx->config_request_triggered = 0;
 }
 
 static void on_subscribe(struct mosquitto *mosq, void *obj, int mid,
@@ -694,6 +819,7 @@ static void on_message(struct mosquitto *mosq, void *obj, const struct mosquitto
         app_logf(stderr, APP_LOG_WARN, "drop mqtt payload too large: %d\n", message->payloadlen);
         return;
     }
+    if (memchr(message->payload, '\0', (size_t)message->payloadlen) != NULL) return;
 
     if (APP_LOG_ENABLED(APP_LOG_DEBUG)) {
         app_logf(stdout, APP_LOG_DEBUG, "mqtt raw len=%d topic=%s\n", message->payloadlen, message->topic);
@@ -713,9 +839,11 @@ static void on_message(struct mosquitto *mosq, void *obj, const struct mosquitto
     json_buf[message->payloadlen] = '\0';
 
     struct json_object *scan_json = json_tokener_parse(json_buf);
-    int scan_handled = scan_json != NULL && ns_scan_manager_handle(ctx->scan_manager, scan_json);
+    int handled = !web_debug_manual() && scan_json != NULL &&
+        (handle_wakeup_message(ctx, scan_json, message->retain) ||
+         ns_scan_manager_handle(ctx->scan_manager, scan_json));
     json_object_put(scan_json);
-    if (scan_handled) {
+    if (handled) {
         free(json_buf);
         return;
     }
@@ -727,11 +855,16 @@ static void on_message(struct mosquitto *mosq, void *obj, const struct mosquitto
         return;
     }
     if (mac_msg->msg_type == MSG_TYPE_NS_CONFIG_DOWN) {
+        web_debug_snapshot("ns-config", json_buf, ctx->config.gateway_id);
         app_log_ns_raw(ctx, stdout, "ns config down raw json: %s\n", json_buf);
     } else if (mac_msg->msg_type == MSG_TYPE_NS_DATA_DOWN) {
         app_log_ns_raw(ctx, stdout, "ns data down raw json: %s\n", json_buf);
     }
     free(json_buf);
+    if (web_debug_manual()) {
+        free_mac_msg(mac_msg);
+        return;
+    }
 
     uint32_t struct_len = mac_msg_wire_len(mac_msg);
     if (struct_len == 0) {
@@ -739,12 +872,13 @@ static void on_message(struct mosquitto *mosq, void *obj, const struct mosquitto
         free_mac_msg(mac_msg);
         return;
     }
-    if (!ctx->config_ack_received && mac_msg->msg_type == MSG_TYPE_NS_CONFIG_DOWN) {
-        ctx->config_ack_received = 1;
-        app_logf(stdout, APP_LOG_INFO, "config response received\n");
-    }
-
+    int is_config = mac_msg->msg_type == MSG_TYPE_NS_CONFIG_DOWN;
+    if (is_config) pthread_mutex_lock(&ctx->config_lock);
     int rc = send_mqtt_payload_to_spi(ctx, mac_msg, struct_len);
+    if (is_config) {
+        if (rc == IPC_SMP_OK) ctx->config_ack_received = 1;
+        pthread_mutex_unlock(&ctx->config_lock);
+    }
     print_mac_msg(mac_msg);
     if (rc != IPC_SMP_OK) {
         app_logf(stderr, APP_LOG_ERROR, "send mqtt->spi failed rc=%d topic=%s type=%d len=%u\n", rc, message->topic, (int)mac_msg->msg_type, (unsigned)struct_len);
@@ -774,7 +908,7 @@ static void process_spi_uplink(AppContext *ctx) {
             break;
         }
 
-        if (strlen(ctx->config.pub_topic) > 0) {
+        if (!web_debug_manual() && strlen(ctx->config.pub_topic) > 0) {
             if (msg.len < sizeof(MacMsgType_e)) {
                 app_logf(stderr, APP_LOG_WARN, "drop spi payload invalid len=%u\n", (unsigned)msg.len);
             } else {
@@ -847,17 +981,25 @@ static void process_spi_uplink(AppContext *ctx) {
                             free_json_str(json_out);
                         }
                     }
+                } else if ((uint32_t)msg_type == IPC_WAKEUP_REPLY) {
+                    WakeupReply reply;
+                    if (msg.len == sizeof(reply)) {
+                        memcpy(&reply, msg.payload, sizeof(reply));
+                        publish_wakeup_reply(ctx, &reply);
+                    }
                 } else if (msg_type == MSG_TYPE_CONFIG_REQ) {
                     if (msg.len < sizeof(ConfigReq_t)) {
                         app_logf(stderr, APP_LOG_WARN, "drop spi payload config_req len=%u need=%u\n", (unsigned)msg.len, (unsigned)sizeof(ConfigReq_t));
                     } else {
                         ConfigReq_t req;
                         memcpy(&req, msg.payload, sizeof(ConfigReq_t));
-                        if (req.req_data_type == 1) {
-                            ctx->config_request_triggered = 1;
+                        if (req.req_data_type == 1 || req.req_data_type == 2) {
+                            pthread_mutex_lock(&ctx->config_lock);
+                            ctx->config_request_triggered = req.req_data_type == 1;
                             ctx->config_ack_received = 0;
                             send_config_request(ctx);
                             ctx->last_config_req_time = time(NULL);
+                            pthread_mutex_unlock(&ctx->config_lock);
                             app_logf(stdout, APP_LOG_INFO, "config request triggered by spi struct\n");
                         } else {
                             app_logf(stdout, APP_LOG_INFO, "ignore config_req req_data_type=%d\n", req.req_data_type);
@@ -915,6 +1057,7 @@ static void send_heartbeat(AppContext *ctx) {
         if (rc != MOSQ_ERR_SUCCESS) {
             app_logf(stderr, APP_LOG_ERROR, "heartbeat publish failed: %s\n", mosquitto_strerror(rc));
         } else {
+            web_debug_snapshot("heartbeat", payload_str, ctx->config.gateway_id);
             app_logf(stdout, APP_LOG_INFO, "heartbeat sent to %s: %s\n", topic, payload_str);
         }
         free_json_str(payload_str);
@@ -1017,6 +1160,7 @@ int main(int argc, char *argv[]) {
              getenv("LOG_UDP_PORT") ? getenv("LOG_UDP_PORT") : "5514");
 
     pthread_mutex_init(&ctx.tx_lock, NULL);
+    pthread_mutex_init(&ctx.config_lock, NULL);
     pthread_mutex_init(&ctx.led_lock, NULL);
     pthread_mutex_init(&ctx.stats_lock, NULL);
 
@@ -1189,7 +1333,7 @@ int main(int argc, char *argv[]) {
         ipc_smp_periodic_check(ctx.ch_mqtt_to_spi);
         pthread_mutex_unlock(&ctx.tx_lock);
 
-        ns_scan_manager_tick(ctx.scan_manager);
+        if (!web_debug_manual()) ns_scan_manager_tick(ctx.scan_manager);
 
         time_t now = time(NULL);
         if (difftime(now, ctx.last_heartbeat_time) >= ctx.config.heartbeat_interval) {
@@ -1197,10 +1341,12 @@ int main(int argc, char *argv[]) {
             ctx.last_heartbeat_time = now;
         }
 
-        if (ctx.config_request_triggered && !ctx.config_ack_received && difftime(now, ctx.last_config_req_time) >= 10) {
+        pthread_mutex_lock(&ctx.config_lock);
+        if (!web_debug_manual() && ctx.config_request_triggered && !ctx.config_ack_received && difftime(now, ctx.last_config_req_time) >= 10) {
             send_config_request(&ctx);
             ctx.last_config_req_time = now;
         }
+        pthread_mutex_unlock(&ctx.config_lock);
         mqtt_led_tick_connected(&ctx);
     }
 
@@ -1229,6 +1375,7 @@ cleanup:
     }
 
     pthread_mutex_destroy(&ctx.tx_lock);
+    pthread_mutex_destroy(&ctx.config_lock);
     pthread_mutex_destroy(&ctx.led_lock);
     pthread_mutex_destroy(&ctx.stats_lock);
     return exit_code;

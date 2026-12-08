@@ -82,6 +82,7 @@ if reset_stopped_tk8710; then exit 13; fi
     tool.write_text('#!/bin/sh\necho reset >> "$TRACE"\nexit "${RESET_FAIL:-0}"\n')
     tool.chmod(0o755)
     sandbox=source.replace('/proc/',str(proc)+'/')
+    sandbox=sandbox.replace('/run/rf-debug',str(root/'rf-debug'))
     sandbox=sandbox.replace('/var/run/tdaemon_job.pid',str(root/'pid'))
     sandbox=sandbox.replace('/var/run/tdaemon_job.lock',str(root/'lock'))
     sandbox=sandbox.replace('/etc/tdaemon.conf',str(config))

@@ -1,0 +1,59 @@
+{
+  "profile_version": "TKG880-1",
+  "gateway_id_suffix": "0880",
+  "gateway_timeout": 90,
+  "pcb_mqtt": {
+    "mqtt_host": "1.13.182.70",
+    "mqtt_port": 41986,
+    "username": "gsgw01",
+    "password": ""
+  },
+  "network": {
+    "pcb_gateway_id": "9999999999999991",
+    "gateway_id": "",
+    "discovery_port": 20165,
+    "discovery_subnets": ["192.168.100.0/24", "192.168.200.0/24"],
+    "ssh_port": 22,
+    "ssh_username": "root",
+    "ssh_key_file": "",
+    "ssh_password_env": ""
+  },
+  "i2c_bus": 0,
+  "ethernet": {
+    "peer": ""
+  },
+  "gps": {
+    "interval_ms": 2000,
+    "timeout_s": 60,
+    "min_satellites": null,
+    "min_snr": null,
+    "pps": {
+      "enabled": false,
+      "duration_s": 15,
+      "min_edges": 3,
+      "interval_s": null,
+      "tolerance_s": null
+    }
+  },
+  "registers": {
+    "path": "",
+    "sha256": "",
+    "args": [],
+    "success_patterns": []
+  },
+  "desense": {
+    "start_hz": 470000000,
+    "stop_hz": 510000000,
+    "mode": "500k",
+    "rounds": 5,
+    "timeout_s": 240,
+    "max_dbm_hz": null,
+    "max_mean_dbm_hz": null
+  },
+  "acm": {
+    "frequencies_hz": [470000000, 490000000, 509000000],
+    "interval_ms": 1000,
+    "timeout_s": 240,
+    "max_iq_variance": null
+  }
+}

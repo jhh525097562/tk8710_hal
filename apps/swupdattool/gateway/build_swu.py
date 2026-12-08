@@ -1,4 +1,4 @@
-"""Build fixed three-application CPIO SWU; run in WSL, never installs it."""
+"""Build the gateway application CPIO SWU on WSL."""
 import argparse, hashlib, json, pathlib, re, shlex, shutil, subprocess, tempfile
 
 p=argparse.ArgumentParser()
@@ -13,7 +13,8 @@ if target.exists():p.error('output already exists; choose a new release filename
 host=sdk/'buildroot/output/rockchip_hd_rk3506b_iot_emmc/host'
 cc=host/'bin/arm-buildroot-linux-gnueabihf-gcc'
 source=sdk/'device/rockchip/common/extra-parts/userdata/normal'
-names=['mqtt_bridge','web_server','tk8710_gw']
+names=['mqtt_bridge','web_server','tk8710_gw','Test8710RFTxTone','Test8710RxSensitivity',
+       'Test8710W_R_Reg','factory_acm','factory_desense']
 rootfs=sdk/'buildroot/output/rockchip_hd_rk3506b_iot_emmc/target'
 readelf=host/'bin/arm-buildroot-linux-gnueabihf-readelf'
 def dependencies(binary, seen=None):

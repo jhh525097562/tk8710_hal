@@ -36,7 +36,17 @@ cleanup() {
 trap cleanup EXIT
 cp -a "$source_dir/." "$tmp/"
 
-for name in tk8710_gw Test8710Loopback Test8710RFTxTone Test8710RxSensitivity Test8710W_R_Reg; do
+debug_source=${RK3506_APP_SOURCE:-$(dirname "$source_dir")}
+debug_hal=${TK8710_HAL_SOURCE:-/mnt/d/CodexWorkSpace/tk8710_hal_v1.6}
+debug_build="$debug_source/880出厂测试工具/board/build.sh"
+[[ -f "$debug_build" && -d "$debug_hal" ]] || {
+    echo "Missing RF tools source. Set RK3506_APP_SOURCE and TK8710_HAL_SOURCE." >&2
+    exit 1
+}
+host="$sdk/buildroot/output/rockchip_hd_rk3506b_iot_emmc/host"
+PATH="$host/bin:$PATH" FACTORY_RF_ONLY=1 FACTORY_OUTPUT_DIR="$tmp" bash "$debug_build" "$debug_hal"
+
+for name in tk8710_gw Test8710Loopback Test8710RFTxTone Test8710RxSensitivity Test8710W_R_Reg factory_acm factory_desense; do
     [[ -f "$tmp/$name" ]] || { echo "Missing required ARM executable: $name" >&2; exit 1; }
     file "$tmp/$name" | grep -q 'ELF 32-bit LSB.*ARM' || {
         echo "Not an RK3506 32-bit ARM executable: $name" >&2
@@ -46,7 +56,7 @@ done
 
 find "$tmp" -type d -exec chmod 755 {} +
 find "$tmp" -type f -exec chmod 644 {} +
-chmod 755 "$tmp/tk8710_gw" "$tmp"/Test8710*
+chmod 755 "$tmp/tk8710_gw" "$tmp"/Test8710* "$tmp/factory_acm" "$tmp/factory_desense"
 
 backup=$(mktemp -d "$sdk/output/tk8710-userdata-backup-XXXXXX")
 while IFS= read -r -d '' entry; do
@@ -73,4 +83,4 @@ done < <(cd "$tmp" && find . -type f -print0)
 echo "TK8710 app source: $source_dir"
 echo "TK8710 files staged: $file_count"
 echo "TK8710 userdata backup: $backup"
-sha256sum "$source_dir/tk8710_gw" "$userdata/tk8710_gw"
+sha256sum "$userdata/tk8710_gw" "$userdata/factory_acm" "$userdata/factory_desense"

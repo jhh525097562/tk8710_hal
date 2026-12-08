@@ -6,7 +6,7 @@
   var stopped = false;
   var host = document.querySelector('.status-card--system .status-card-body');
   if (host) {
-    [['gw-running','网关程序状态'],['gw-version','网关程序版本'],['gw-uptime','网关程序运行时长'],
+    [['gw-running','网关程序状态'],['mqtt-state','MQTT 连接状态'],['gw-version','网关程序版本'],['gw-uptime','网关程序运行时长'],
      ['gw-rf','射频状态（天线0～7）'],['gw-gps','GPS启用状态'],['sys-watchdog','片内看门狗']].forEach(function(item) {
       var row=document.createElement('div'); row.className='status-kv-row';
       var label=document.createElement('div'); label.className='status-kv-label'; label.textContent=item[1];
@@ -16,6 +16,12 @@
   }
   function updateGateway(res) {
     var gw=res.tk8710_gw || {}, e;
+    if(e=document.getElementById('mqtt-state')) {
+      var mqtt=res.mqtt || {};
+      var labels={connected:'已连接',connecting:'连接中',reconnecting:'重连中',fault:'故障',stopped:'已停止'};
+      e.textContent=labels[mqtt.state] || '状态不可用';
+      e.style.color=mqtt.state==='connected'?'#17633b':mqtt.state==='fault'?'#b42318':'';
+    }
     if(e=document.getElementById('sys-watchdog')) {
       var w=res.watchdog||{}, reasons={device_missing:'设备未就绪',device_busy:'设备被占用',
         device_open_failed:'设备打开失败',device_access_failed:'设备访问失败',
